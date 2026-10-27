@@ -4,10 +4,13 @@ __pycache__/
 .pytest_cache/
 output/
 tmp/
+promo/
 dist/
+dist_single/
 build/
+build_single/
+bin/ffmpeg.exe
 app_settings.ini
 analysis_cache.db*
-dist_single/
-build_single/
 GuangYinStory_data/
+对话历史记录.txt

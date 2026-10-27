@@ -98,7 +98,51 @@ QListWidget::item {
 }
 QListWidget::item:selected { background: #f6e6d8; color: #2f3a42; }
 QListWidget::item:hover { background: #fbf7f2; }
-QCheckBox, QRadioButton { spacing: 6px; color: #4a3f35; }
+QCheckBox, QRadioButton { spacing: 9px; color: #4a3f35; }
+QRadioButton::indicator {
+    width: 18px;
+    height: 18px;
+    border: 2px solid #c3b6a6;
+    border-radius: 10px;
+    background: #ffffff;
+}
+QRadioButton::indicator:hover { border-color: #a85b33; }
+QRadioButton::indicator:checked {
+    border: 2px solid #a85b33;
+    background: #a85b33;
+}
+QRadioButton::indicator:disabled {
+    border-color: #e0d8cf;
+    background: #f5f2ee;
+}
+QCheckBox::indicator {
+    width: 18px;
+    height: 18px;
+    border: 2px solid #c3b6a6;
+    border-radius: 4px;
+    background: #ffffff;
+}
+QCheckBox::indicator:hover { border-color: #a85b33; }
+QCheckBox::indicator:checked {
+    border: 2px solid #a85b33;
+    background: #a85b33;
+}
+QCheckBox::indicator:disabled {
+    border-color: #e0d8cf;
+    background: #f5f2ee;
+}
+QListWidget::indicator {
+    width: 16px;
+    height: 16px;
+    border: 2px solid #c3b6a6;
+    border-radius: 4px;
+    background: #ffffff;
+}
+QListWidget::indicator:checked {
+    border: 2px solid #a85b33;
+    background: #a85b33;
+}
+QRadioButton:checked, QCheckBox:checked { color: #8a4b2a; font-weight: 600; }
 QProgressBar {
     border: none;
     border-radius: 7px;

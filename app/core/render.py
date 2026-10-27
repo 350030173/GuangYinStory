@@ -100,28 +100,6 @@ def resolve_encoder(encode_mode: str) -> tuple[str, list[str]]:
     return "libx264", ["-preset", "medium", "-crf", "20"]
 
 
-def _boundary_points(w: int, h: int) -> np.ndarray:
-    sx, sy = float(w - 1), float(h - 1)
-    return np.array(
-        [
-            [0, 0],
-            [sx / 2, 0],
-            [sx, 0],
-            [0, sy / 2],
-            [sx / 2, sy / 2],
-            [sx, sy / 2],
-            [0, sy],
-            [sx / 2, sy],
-            [sx, sy],
-        ],
-        dtype=np.float32,
-    )
-
-
-def mesh_points(pts68: np.ndarray, w: int, h: int) -> np.ndarray:
-    return np.vstack([pts68.astype(np.float32), _boundary_points(w, h)])
-
-
 def build_triangles(points: np.ndarray, w: int, h: int) -> np.ndarray:
     subdiv = cv2.Subdiv2D((0, 0, w, h))
     for x, y in points:
@@ -150,29 +128,53 @@ def _paste_triangle(
     src_tri: np.ndarray,
     dst_tri: np.ndarray,
     out: np.ndarray,
-    mask: np.ndarray,
 ) -> None:
+    """按 face-movie 的方式：抗锯齿 float 三角蒙版 + 羽化混合。
+
+    src/out 都是 float32；三角边缘用 cv2.LINE_AA，和原图混合，
+    避免硬写入造成三角形碎片/锯齿。
+    """
     out_h, out_w = out.shape[:2]
-    x, y, w, h = cv2.boundingRect(dst_tri.astype(np.float32))
-    x0, y0 = max(0, x), max(0, y)
-    x1, y1 = min(out_w, x + w), min(out_h, y + h)
+    sr = cv2.boundingRect(np.float32([src_tri]))
+    dr = cv2.boundingRect(np.float32([dst_tri]))
+    if sr[2] <= 0 or sr[3] <= 0 or dr[2] <= 0 or dr[3] <= 0:
+        return
+    # 裁剪到画布
+    x0, y0 = max(0, dr[0]), max(0, dr[1])
+    x1, y1 = min(out_w, dr[0] + dr[2]), min(out_h, dr[1] + dr[3])
     if x1 <= x0 or y1 <= y0:
         return
-    local_dst = dst_tri - np.array([x0, y0], dtype=np.float32)
-    local_src = src_tri - np.array([x0, y0], dtype=np.float32)
-    matrix = cv2.getAffineTransform(local_src, local_dst)
+    dst_local = dst_tri - np.array([dr[0], dr[1]], dtype=np.float32)
+    src_local = src_tri - np.array([sr[0], sr[1]], dtype=np.float32)
+    matrix = cv2.getAffineTransform(
+        np.float32(src_local), np.float32(dst_local)
+    )
     warped = cv2.warpAffine(
-        src[y0:y1, x0:x1],
+        src[sr[1] : sr[1] + sr[3], sr[0] : sr[0] + sr[2]],
         matrix,
-        (x1 - x0, y1 - y0),
+        (dr[2], dr[3]),
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_REFLECT_101,
     )
-    tri_mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
-    cv2.fillConvexPoly(tri_mask, np.round(local_dst).astype(np.int32), 255)
-    sel = tri_mask > 0
-    out[y0:y1, x0:x1][sel] = warped[sel]
-    mask[y0:y1, x0:x1][sel] = 255
+    tri_mask = np.zeros((dr[3], dr[2], 3), dtype=np.float32)
+    cv2.fillConvexPoly(
+        tri_mask,
+        np.round(dst_local).astype(np.int32),
+        (1.0, 1.0, 1.0),
+        lineType=cv2.LINE_AA,
+    )
+    # 计算在输出画布中的实际区域
+    rx0, ry0 = x0, y0
+    rx1, ry1 = x1, y1
+    # 相对于 dr 的偏移（裁剪时）
+    ox = rx0 - dr[0]
+    oy = ry0 - dr[1]
+    rh = ry1 - ry0
+    rw = rx1 - rx0
+    region = out[ry0:ry1, rx0:rx1]
+    m = tri_mask[oy : oy + rh, ox : ox + rw]
+    w = warped[oy : oy + rh, ox : ox + rw]
+    out[ry0:ry1, rx0:rx1] = region * (1.0 - m) + w * m
 
 
 def morph_frame(
@@ -183,30 +185,24 @@ def morph_frame(
     triangles: np.ndarray,
     t: float,
 ) -> np.ndarray:
-    """在 A、B 之间做 t∈[0,1] 的三角剖分形变。"""
-    mean = points_a * (1.0 - t) + points_b * t
-    h, w = img_a.shape[:2]
-    warped_a = np.zeros_like(img_a)
-    warped_b = np.zeros_like(img_b)
-    mask_a = np.zeros((h, w), dtype=np.uint8)
-    mask_b = np.zeros((h, w), dtype=np.uint8)
+    """face-movie 风格：68 点三角剖分 + 抗锯齿羽化蒙版形变。
 
+    凸包内的人脸做三角剖分形变；凸包外的身体/背景保持原图。
+    两个 warped 结果按 t 混合，因此凸包外就是交叉溶解。
+    """
+    mean = points_a * (1.0 - t) + points_b * t
+    a_f = img_a.astype(np.float32)
+    b_f = img_b.astype(np.float32)
+
+    warped_a = a_f.copy()
+    warped_b = b_f.copy()
     for tri in triangles:
         dst = mean[tri]
-        _paste_triangle(img_a, points_a[tri], dst, warped_a, mask_a)
-        _paste_triangle(img_b, points_b[tri], dst, warped_b, mask_b)
+        _paste_triangle(a_f, points_a[tri], dst, warped_a)
+        _paste_triangle(b_f, points_b[tri], dst, warped_b)
 
-    out = cv2.addWeighted(img_a, 1.0 - t, img_b, t, 0)
-    both = (mask_a > 0) & (mask_b > 0)
-    out[both] = (
-        warped_a[both].astype(np.float32) * (1.0 - t)
-        + warped_b[both].astype(np.float32) * t
-    ).astype(np.uint8)
-    only_a = (mask_a > 0) & ~both
-    out[only_a] = warped_a[only_a]
-    only_b = (mask_b > 0) & ~both
-    out[only_b] = warped_b[only_b]
-    return out
+    out = warped_a * (1.0 - t) + warped_b * t
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def _zoom_frame(frame: np.ndarray, factor: float) -> np.ndarray:
@@ -391,11 +387,11 @@ def render_video(
         raise ValueError("没有可用的照片，无法生成视频。")
     if effect not in ("morph", "fade", "zoom", "wipe", "average"):
         raise ValueError(f"未知的视频效果：{effect}")
-    if frame_mode not in ("whole", "face"):
+    if frame_mode not in ("whole", "whole_overlay", "face"):
         raise ValueError(f"未知的画面范围：{frame_mode}")
     encoder = resolve_encoder(encode_mode)
 
-    if frame_mode == "whole":
+    if frame_mode in ("whole", "whole_overlay"):
         canvas = (int(config.WHOLE_VIDEO_SIZE[0]), int(config.WHOLE_VIDEO_SIZE[1]))
         align_size = canvas
         whole = True
@@ -404,29 +400,65 @@ def render_video(
         canvas = (side, side)
         align_size = side
         whole = False
+    overlay = frame_mode == "whole_overlay"
 
     engine = engine or FaceEngine()
     aligned: list[np.ndarray] = []
     landmarks: list[np.ndarray | None] = []
     want_morph = effect == "morph"
     is_average = effect == "average"
+    overlay_prev: np.ndarray | None = None
 
     total_prep = len(items)
     for i, item in enumerate(items):
         if cancel and cancel():
             raise InterruptedError("已取消")
         img = engine.load_image(item.photo.path)
-        if want_morph:
+        pts68 = None
+        if overlay:
+            # face-movie 的 -overlay：新照片贴在上一次的对齐合成图上，
+            # 只覆盖新照片自身的矩形区域，周围保留之前照片。
+            frame, matrix = engine.align_whole(img, item.face, size=canvas)
+            if overlay_prev is not None:
+                src_mask = cv2.warpAffine(
+                    np.ones(img.shape[:2], dtype=np.float32),
+                    matrix,
+                    (canvas[0], canvas[1]),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                )
+                src_mask = np.clip(src_mask, 0.0, 1.0)[..., None]
+                frame = (
+                    frame.astype(np.float32) * src_mask
+                    + overlay_prev.astype(np.float32) * (1.0 - src_mask)
+                ).astype(np.uint8)
+                # 给新照片加一圈白边，接近 face-movie 的 -border 效果。
+                mask_u8 = (src_mask[..., 0] > 0.5).astype(np.uint8) * 255
+                inner = cv2.erode(
+                    mask_u8, np.ones((3, 3), np.uint8), iterations=2
+                )
+                ring = (mask_u8 > 0) & (inner == 0)
+                frame[ring] = (255, 255, 255)
+            overlay_prev = frame
+            if want_morph:
+                pts68 = engine.landmarks68(img, item.face.bbox)
+                if pts68 is not None:
+                    pts68 = cv2.transform(
+                        pts68.reshape(1, -1, 2), matrix
+                    ).reshape(-1, 2)
+                    pts68[:, 0] = np.clip(pts68[:, 0], 0, canvas[0] - 1)
+                    pts68[:, 1] = np.clip(pts68[:, 1], 0, canvas[1] - 1)
+        elif want_morph:
             frame, pts68 = engine.align_with_landmarks(
                 img, item.face, size=align_size, whole=whole
             )
-            landmarks.append(pts68)
         else:
             if whole:
                 frame, _ = engine.align_whole(img, item.face, size=canvas)
             else:
                 frame, _ = engine.align_face(img, item.face, size=canvas[0])
-            landmarks.append(None)
+        landmarks.append(pts68)
         aligned.append(frame)
         if progress:
             progress(
@@ -488,9 +520,13 @@ def render_video(
             pts_b = landmarks[i + 1]
             use_morph = want_morph and pts_a is not None and pts_b is not None
             if use_morph:
-                pa = mesh_points(pts_a, canvas[0], canvas[1])
-                pb = mesh_points(pts_b, canvas[0], canvas[1])
-                triangles = build_triangles((pa + pb) / 2.0, canvas[0], canvas[1])
+                # face-movie 风格：68 点 + 额头点做三角剖分形变；
+                # 身体/背景不参与形变，只做交叉溶解，过渡更平滑。
+                pa = np.asarray(pts_a, dtype=np.float32)
+                pb = np.asarray(pts_b, dtype=np.float32)
+                triangles = build_triangles(
+                    (pa + pb) / 2.0, canvas[0], canvas[1]
+                )
                 use_morph = len(triangles) > 16
             if use_morph:
                 morph_pairs += 1
@@ -503,6 +539,9 @@ def render_video(
                 t = k / (trans_frames + 1)
                 if use_morph:
                     frame = morph_frame(aligned[i], aligned[i + 1], pa, pb, triangles, t)
+                    # 过渡帧轻微模糊，弱化两张脸叠加的硬边/重影。
+                    sigma = max(0.6, min(frame.shape[:2]) * 0.0016)
+                    frame = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma)
                 elif effect == "wipe":
                     frame = _wipe_frame(aligned[i], aligned[i + 1], t)
                 else:

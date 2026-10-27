@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
@@ -42,9 +44,81 @@ from ..core import dates
 from ..core.cache import AnalysisCache
 from ..core.clustering import cluster_faces
 from ..core.engine import list_images
-from ..core.selection import PERIOD_LABELS, PERIOD_SHORT, build_sequence
+from ..core.selection import (
+    PERIOD_LABELS,
+    PERIOD_SHORT,
+    build_sequence,
+    match_cluster,
+    match_reference,
+)
 from ..core.types import ClusterInfo, Photo, SequenceItem
 from .workers import AnalysisWorker, RefWorker, RenderWorker
+
+
+class ReplacePhotoDialog(QDialog):
+    """从同一个人的其他照片里挑一张，替换序列中的当前位置。"""
+
+    def __init__(self, parent, current: SequenceItem, candidates: list[SequenceItem], thumb_func):
+        super().__init__(parent)
+        self.setWindowTitle("换一张照片")
+        self.resize(780, 580)
+        self.selected: SequenceItem | None = None
+
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"当前：{current.date_label} · {Path(current.photo.path).name}\n"
+            f"同一个人还有 {len(candidates)} 张可选。选择后只替换当前位置，"
+            "序列顺序不变；视频会使用新照片。"
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        self.list = QListWidget()
+        self.list.setIconSize(QSize(96, 96))
+        self.list.setUniformItemSizes(True)
+        self.list.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        for it in candidates:
+            pix = thumb_func(it.photo.path, 96)
+            icon = QIcon(pix) if not pix.isNull() else QIcon()
+            li = QListWidgetItem(
+                icon,
+                f"{it.date_label}   ·   清晰度 {it.quality:.2f}   ·   "
+                f"{Path(it.photo.path).name}",
+            )
+            li.setData(Qt.ItemDataRole.UserRole, it)
+            li.setSizeHint(QSize(0, 108))
+            li.setToolTip(it.photo.path)
+            self.list.addItem(li)
+        self.list.itemDoubleClicked.connect(lambda _item: self.accept())
+        self.list.itemSelectionChanged.connect(self._update_button)
+        layout.addWidget(self.list, 1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn_replace = QPushButton("替换")
+        self.btn_replace.setObjectName("primary")
+        self.btn_replace.setEnabled(False)
+        self.btn_replace.clicked.connect(self.accept)
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        row.addWidget(self.btn_replace)
+        row.addWidget(btn_cancel)
+        layout.addLayout(row)
+
+        if candidates:
+            self.list.setCurrentRow(0)
+
+    def _update_button(self) -> None:
+        self.btn_replace.setEnabled(self.list.currentItem() is not None)
+
+    def accept(self) -> None:
+        item = self.list.currentItem()
+        if item is None:
+            return
+        self.selected = item.data(Qt.ItemDataRole.UserRole)
+        super().accept()
 
 
 def _as_bool(value, default: bool = True) -> bool:
@@ -59,8 +133,8 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(config.APP_TITLE)
-        self.resize(1280, 940)
-        self.setMinimumSize(1080, 760)
+        self.resize(1280, 970)
+        self.setMinimumSize(1080, 780)
 
         self.settings = QSettings(
             str(config.SETTINGS_PATH), QSettings.Format.IniFormat
@@ -77,6 +151,7 @@ class MainWindow(QMainWindow):
         self._force_full = False
         self._busy = False
         self._output_user_set = False
+        self._output_seq = 0
         self._last_removed = 0
         self._thumb_cache: dict[tuple[str, int], QPixmap] = {}
         self._preview_full: QPixmap | None = None
@@ -246,19 +321,25 @@ class MainWindow(QMainWindow):
             self.sort_combo.addItem(label, key)
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         self.effect_combo = QComboBox()
-        self.effect_combo.addItem("人脸形变（morph）", "morph")
-        self.effect_combo.addItem("淡入淡出（crossfade）", "fade")
-        self.effect_combo.addItem("缓慢推近（zoom）", "zoom")
-        self.effect_combo.addItem("横向擦除（wipe）", "wipe")
+        self.effect_combo.addItem("人脸形变（face-movie 风格）", "morph")
         self.effect_combo.addItem("平均脸结尾（average）", "average")
+        self.effect_combo.setToolTip(
+            "只保留 face-movie 的两种：人脸形变 / 平均脸结尾。"
+        )
         self.effect_combo.currentIndexChanged.connect(self._on_effect_changed)
         self.frame_combo = QComboBox()
-        self.frame_combo.addItem("整张照片（人脸对齐）", "whole")
+        self.frame_combo.addItem(
+            "整张照片（face-movie 风格，叠加式）", "whole_overlay"
+        )
+        self.frame_combo.addItem("整张照片（逐张）", "whole")
         self.frame_combo.addItem("人脸特写（512×512）", "face")
         self.frame_combo.setToolTip(
-            "整张照片：保留身体和背景，把人脸对齐到画面同一位置（类似 face-movie）；\n"
+            "整张照片（叠加式）：新照片叠在上一次的对齐图上，背景/身体逐步累积，"
+            "和 face-movie 的 demo 一样。\n"
+            "整张照片（逐张）：每张独立显示，背景直接溶解。\n"
             "人脸特写：只保留脸部特写。"
         )
+        self.frame_combo.currentIndexChanged.connect(self._on_frame_mode_changed)
         self.hold_spin = QDoubleSpinBox()
         self.hold_spin.setRange(0.2, 5.0)
         self.hold_spin.setSingleStep(0.1)
@@ -302,12 +383,14 @@ class MainWindow(QMainWindow):
         v3.addLayout(time_row)
         self.date_check = QCheckBox("在视频中显示日期")
         self.date_check.setChecked(True)
+        self.date_check.toggled.connect(self._on_date_changed)
         v3.addWidget(self.date_check)
         left_layout.addWidget(g3)
 
         # 输出放在固定底栏，避免被滚动区挡住
         self.output_edit = QLineEdit()
         self.output_edit.setPlaceholderText("默认输出到 output/…")
+        self.output_edit.textEdited.connect(self._on_output_edited)
         self.btn_browse = QPushButton("另存为…")
         self.btn_browse.clicked.connect(self._choose_output)
         self.ffmpeg_label = QLabel("")
@@ -335,6 +418,22 @@ class MainWindow(QMainWindow):
         self.btn_analyze.setObjectName("primary")
         self.btn_analyze.setMinimumHeight(42)
         self.btn_analyze.clicked.connect(self._start_analysis)
+        self.analyze_device = QComboBox()
+        self.analyze_device.addItem("CPU（推荐）", "cpu")
+        self.analyze_device.addItem("GPU（需 CUDA 版）", "gpu")
+        model = self.analyze_device.model()
+        gpu_item = model.item(1) if hasattr(model, "item") else None
+        if gpu_item is not None:
+            gpu_item.setEnabled(False)
+            gpu_item.setToolTip(
+                "当前安装的 OpenCV 是 CPU 版，无法用 GPU 做检测/特征提取。\n"
+                "12 张照片 CPU 分析约 1.3 秒，GPU 收益很小。"
+            )
+        self.analyze_device.setFixedWidth(126)
+        self.analyze_device.setToolTip(
+            "开始分析（检测 + 人脸特征）目前只能使用 CPU。\n"
+            "生成视频后面的“编码”选择才支持 GPU（NVENC/QSV/AMF）。"
+        )
         self.btn_generate = QPushButton("生成视频")
         self.btn_generate.setObjectName("accent")
         self.btn_generate.setMinimumHeight(42)
@@ -343,6 +442,7 @@ class MainWindow(QMainWindow):
         self.encode_combo.addItem("自动", "auto")
         self.encode_combo.addItem("CPU", "cpu")
         self.encode_combo.addItem("GPU", "gpu")
+        self.encode_combo.currentIndexChanged.connect(self._on_encode_changed)
         self.encode_combo.setFixedWidth(82)
         self.encode_combo.setToolTip(
             "自动：检测到可用显卡硬件编码时优先用 GPU，否则 CPU。\n"
@@ -353,7 +453,14 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setObjectName("ghost")
         self.btn_cancel.setVisible(False)
         self.btn_cancel.clicked.connect(self._cancel_current)
-        footer_layout.addWidget(self.btn_analyze)
+        analyze_row = QHBoxLayout()
+        analyze_row.setSpacing(6)
+        analyze_row.addWidget(self.btn_analyze, 1)
+        ana_label = QLabel("分析")
+        ana_label.setObjectName("muted")
+        analyze_row.addWidget(ana_label)
+        analyze_row.addWidget(self.analyze_device)
+        footer_layout.addLayout(analyze_row)
         gen_row = QHBoxLayout()
         gen_row.setSpacing(6)
         gen_row.addWidget(self.btn_generate, 1)
@@ -415,7 +522,7 @@ class MainWindow(QMainWindow):
         self.btn_remove = QPushButton("移除")
         self.btn_remove.setObjectName("ghost")
         self.btn_remove.clicked.connect(self._remove_current)
-        order_hint = QLabel("视频按此顺序生成")
+        order_hint = QLabel("视频按此顺序生成 · 右键可换一张")
         order_hint.setObjectName("muted")
         for b in (
             self.btn_select_all,
@@ -438,6 +545,9 @@ class MainWindow(QMainWindow):
         self.list.itemChanged.connect(self._on_item_changed)
         self.list.currentItemChanged.connect(self._on_current_changed)
         self.list.itemDoubleClicked.connect(self._on_open_image)
+        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._show_photo_menu)
+        self.list.setToolTip("右键某张照片可以换一张")
         splitter.addWidget(self.list)
 
         preview_panel = QFrame()
@@ -920,6 +1030,7 @@ class MainWindow(QMainWindow):
         self._force_full = False
         self._populate_clusters()
         self._set_busy(False)
+        self.progress.setValue(100)
         self._update_default_output()
         self._rebuild_sequence()
 
@@ -976,6 +1087,7 @@ class MainWindow(QMainWindow):
         if not checked:
             return
         self._update_controls()
+        self._refresh_output_name()
         if (
             self.mode_ref.isChecked()
             and self.photos
@@ -1003,8 +1115,23 @@ class MainWindow(QMainWindow):
             self._rebuild_sequence()
 
     def _on_effect_changed(self) -> None:
+        self._refresh_output_name()
+
+    def _on_frame_mode_changed(self) -> None:
+        self._refresh_output_name()
+
+    def _on_encode_changed(self) -> None:
+        self._refresh_output_name()
+
+    def _on_date_changed(self) -> None:
+        self._refresh_output_name()
+
+    def _on_output_edited(self, _text: str) -> None:
+        self._output_user_set = True
+
+    def _refresh_output_name(self) -> None:
         if not self._output_user_set:
-            self._update_default_output()
+            self._update_default_output(force=True)
 
     def _recluster(self) -> None:
         if self._busy or not self.photos:
@@ -1045,11 +1172,13 @@ class MainWindow(QMainWindow):
     def _rebuild_sequence(self) -> None:
         if not self.photos:
             self._populate_list([], 0)
+            self._refresh_output_name()
             return
         mode = "reference" if self.mode_ref.isChecked() else "cluster"
         cluster_id = self.cluster_combo.currentData()
         if mode == "cluster" and cluster_id is None:
             self._populate_list([], 0)
+            self._refresh_output_name()
             return
         period = self.dedupe_combo.currentData() or "none"
         try:
@@ -1064,6 +1193,7 @@ class MainWindow(QMainWindow):
             )
         except Exception as exc:  # pragma: no cover - UI 兜底
             QMessageBox.critical(self, "选片失败", str(exc))
+            self._refresh_output_name()
             return
         self._populate_list(items, removed)
 
@@ -1080,6 +1210,7 @@ class MainWindow(QMainWindow):
             self.status_label.setText(
                 f"序列已就绪：{len(items)} 张，按“{self.sort_combo.currentText()}”排序{extra}。"
             )
+        self._refresh_output_name()
 
     def _populate_list(self, items: list[SequenceItem], removed: int) -> None:
         self._last_removed = removed
@@ -1096,10 +1227,7 @@ class MainWindow(QMainWindow):
             else:
                 icon = QIcon(self._thumb_placeholder)
                 queued = True
-            text = (
-                f"{it.date_label}   ·   清晰度 {it.quality:.2f}   ·   "
-                f"{Path(it.photo.path).name}"
-            )
+            text = self._sequence_text(it)
             li = QListWidgetItem(icon, text)
             li.setData(Qt.ItemDataRole.UserRole, it)
             li.setFlags(li.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -1147,6 +1275,13 @@ class MainWindow(QMainWindow):
             parts.append(f"去重 -{self._last_removed}")
         self.count_label.setText(" · ".join(parts))
 
+    @staticmethod
+    def _sequence_text(it: SequenceItem) -> str:
+        return (
+            f"{it.date_label}   ·   清晰度 {it.quality:.2f}   ·   "
+            f"{Path(it.photo.path).name}"
+        )
+
     def _on_item_changed(self, _item) -> None:
         self._update_count()
 
@@ -1173,6 +1308,7 @@ class MainWindow(QMainWindow):
             return
         self.list.takeItem(row)
         self._update_count()
+        self._refresh_output_name()
 
     def _checked_items(self) -> list[SequenceItem]:
         items: list[SequenceItem] = []
@@ -1273,6 +1409,96 @@ class MainWindow(QMainWindow):
             except OSError as exc:
                 QMessageBox.warning(self, "无法打开", str(exc))
 
+    def _show_photo_menu(self, pos) -> None:
+        item = self.list.itemAt(pos)
+        if item is None:
+            return
+        data = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(data, SequenceItem):
+            return
+        menu = QMenu(self)
+        act_replace = menu.addAction("换一张…")
+        act_open = menu.addAction("打开原图")
+        act_remove = menu.addAction("从序列移除")
+        chosen = menu.exec(self.list.viewport().mapToGlobal(pos))
+        if chosen is act_replace:
+            self._replace_photo(item)
+        elif chosen is act_open:
+            self._on_open_image(item)
+        elif chosen is act_remove:
+            self.list.takeItem(self.list.row(item))
+            self._update_count()
+            self._refresh_output_name()
+            self.status_label.setText("已从序列移除。")
+
+    def _replace_photo(self, item: QListWidgetItem) -> None:
+        current = item.data(Qt.ItemDataRole.UserRole)
+        if not isinstance(current, SequenceItem):
+            return
+
+        current_paths = set()
+        for i in range(self.list.count()):
+            data = self.list.item(i).data(Qt.ItemDataRole.UserRole)
+            if isinstance(data, SequenceItem):
+                current_paths.add(data.photo.path)
+
+        mode = "reference" if self.mode_ref.isChecked() else "cluster"
+        if mode == "cluster":
+            cid = self.cluster_combo.currentData()
+            if cid is None:
+                QMessageBox.information(self, "没有候选", "还没有选定人物。")
+                return
+            all_items = match_cluster(self.photos, int(cid))
+        else:
+            if not self.ref_embeddings:
+                QMessageBox.information(
+                    self, "没有候选", "参考照片模式还没有可用的参考特征。"
+                )
+                return
+            all_items = match_reference(
+                self.photos, self.ref_embeddings, self.match_spin.value()
+            )
+
+        candidates = [
+            it for it in all_items if it.photo.path not in current_paths
+        ]
+        candidates.sort(
+            key=lambda it: (
+                it.date is None,
+                it.date or datetime.datetime.max,
+                it.photo.path.lower(),
+            )
+        )
+        if not candidates:
+            QMessageBox.information(
+                self,
+                "没有候选",
+                "同一个人的其他照片都已经在序列里了。\n"
+                "如果同一天的照片被去重过滤掉了，它们也会出现在候选里；"
+                "没有就说明这个人的照片已经全部在列表中了。",
+            )
+            return
+
+        dlg = ReplacePhotoDialog(self, current, candidates, self._thumb)
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.selected is None:
+            return
+        new_item = dlg.selected
+        checked = item.checkState()
+        item.setData(Qt.ItemDataRole.UserRole, new_item)
+        pix = self._thumb(new_item.photo.path, 84)
+        item.setIcon(QIcon(pix) if not pix.isNull() else QIcon())
+        item.setText(self._sequence_text(new_item))
+        item.setToolTip(new_item.photo.path)
+        item.setCheckState(checked)
+        self.list.setCurrentItem(item)
+        self._on_current_changed(item, None)
+        self._update_count()
+        self._refresh_output_name()
+        self.status_label.setText(
+            f"已换为：{Path(new_item.photo.path).name}"
+            f"（{new_item.date_label}），位置不变。"
+        )
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         if self._preview_full is not None:
@@ -1297,9 +1523,12 @@ class MainWindow(QMainWindow):
         name = Path(self.folder).name if self.folder else "成长视频"
         for ch in '<>:"/\\|?*':
             name = name.replace(ch, "_")
-        effect = "形变" if self.effect_combo.currentData() == "morph" else "淡入淡出"
-        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        return str(config.OUTPUT_DIR / f"{name}_{effect}_{stamp}.mp4")
+        stamp = datetime.datetime.now().strftime("%Y%m%d")
+        while True:
+            self._output_seq += 1
+            path = config.OUTPUT_DIR / f"{name}_{stamp}_{self._output_seq:03d}.mp4"
+            if not path.exists():
+                return str(path)
 
     def _update_default_output(self, force: bool = False) -> None:
         if self._output_user_set and not force:
@@ -1365,9 +1594,11 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self.progress.setValue(100)
         self.status_label.setText(f"视频已生成：{output}")
-        mode_label = (
-            "整张照片" if stats.get("frame_mode") == "whole" else "人脸特写"
-        )
+        mode_label = {
+            "whole": "整张照片",
+            "whole_overlay": "整张照片（叠加式）",
+            "face": "人脸特写",
+        }.get(stats.get("frame_mode", ""), "整张照片")
         effect_names = {
             "morph": "人脸形变",
             "fade": "淡入淡出",
@@ -1438,6 +1669,7 @@ class MainWindow(QMainWindow):
     def _update_controls(self) -> None:
         ref_mode = self.mode_ref.isChecked()
         self.btn_folder.setEnabled(not self._busy)
+        self.analyze_device.setEnabled(not self._busy)
         self.btn_refs.setEnabled(ref_mode and not self._busy)
         self.mode_ref.setEnabled(not self._busy)
         self.mode_cluster.setEnabled(not self._busy)
@@ -1488,9 +1720,9 @@ class MainWindow(QMainWindow):
             "   自动聚类模式：分析后从下拉框选择人物。\n\n"
             "3. 选择排序依据；去重粒度可选天/周/月/季/年，\n"
             "   同一时段只保留质量最高的一张（按清晰度、大小、正脸程度打分）。\n\n"
-            "4. 画面范围默认“整张照片（人脸对齐）”，保留身体和背景；\n"
-            "   也可以切换成“人脸特写”。\n\n"
-            "5. 选择人脸形变或淡入淡出，点击“生成视频”。\n\n"
+            "4. 画面范围默认“整张照片（face-movie 风格，叠加式）”；\n"
+            "   也可以切换成“人脸特写”。视频效果固定为 face-movie 人脸形变。\n\n"
+            "5. 过渡建议 1.5~2.5 秒、停留 0.8~1.2 秒，点击“生成视频”。\n\n"
             "提示：再次打开或重新选择文件夹会自动读取历史记录；\n"
             "发现新照片时会提示增量分析。参考照片最好包含小时候和成年后的正脸；\n"
             "匹配阈值越低越宽松，聚类阈值越低越容易合并成一个人。",

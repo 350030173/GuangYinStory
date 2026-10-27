@@ -1,21 +1,26 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
 set "PYTHON=D:\Python313\python.exe"
 if not exist "%PYTHON%" set "PYTHON=python"
+
+echo Installing/checking dependencies...
 "%PYTHON%" -m pip install -r requirements-dev.txt
 if errorlevel 1 (
-    echo 依赖安装失败。
-    pause
+    echo Dependency installation failed.
+    if not defined CI pause
     exit /b 1
 )
+
+echo.
+echo Building folder version...
 "%PYTHON%" -m PyInstaller --noconfirm --clean guangyin.spec
 if errorlevel 1 (
-    echo 打包失败。
-    pause
+    echo Build failed.
+    if not defined CI pause
     exit /b 1
 )
+
 echo.
-echo 打包完成：dist\GuangYinStory\GuangYinStory.exe
-echo 分发时需要复制整个 dist\GuangYinStory 文件夹。
-pause
+echo Build complete: dist\GuangYinStory\GuangYinStory.exe
+echo Copy the whole dist\GuangYinStory folder.
+if not defined CI pause

@@ -1,5 +1,6 @@
 
 @echo off
+cd /d "%~dp0"
 
 ::	【有道云笔记】github上传项目步骤
 ::	https://share.note.youdao.com/s/AzNuXRAH
