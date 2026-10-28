@@ -20,14 +20,18 @@ MODEL_YUNET = "models/face_detection_yunet_2023mar.onnx"
 MODEL_SFACE = "models/face_recognition_sface_2021dec.onnx"
 MODEL_LBF = "models/lbfmodel.yaml"
 
-DEFAULT_MATCH_THRESHOLD = 0.36
-DEFAULT_CLUSTER_THRESHOLD = 0.36
+DEFAULT_MATCH_THRESHOLD = 0.60
+DEFAULT_CLUSTER_THRESHOLD = 0.60
 
 VIDEO_SIZE = 512
 WHOLE_VIDEO_SIZE = (1280, 720)  # 整张照片模式：与 face-movie demo 一致的 16:9
 VIDEO_FPS = 30
 DEFAULT_HOLD_SECONDS = 0.2
 DEFAULT_TRANSITION_SECONDS = 2.0
+
+# 形变质量参数：颜色向序列中位数靠拢，过渡帧轻度锐化。
+MORPH_COLOR_STRENGTH = 0.5
+MORPH_UNSHARP_AMOUNT = 0.25
 
 DETECT_MAX_SIDE = 1600
 

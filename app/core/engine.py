@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageOps
 
 from .. import config
+from .morph import similarity_transform
 from .quality import face_quality
 from .types import Face, Photo
 
@@ -200,9 +201,17 @@ class FaceEngine:
 
     @staticmethod
     def _matrix_for(face: Face, template: np.ndarray) -> np.ndarray:
-        src = face.points5.astype(np.float32)
-        dst = template.astype(np.float32)
-        matrix, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
+        """双眼中心 → 模板的相似变换。
+
+        只用两只眼睛：它们决定人脸的旋转和缩放，而且不随笑容、嘴型变化。
+        嘴角、鼻尖的位置容易受表情/年龄影响，放进对齐会让每张脸的
+        缩放和角度抖动；鼻尖/嘴角交给后面的 68 点形变去对齐。
+        """
+        src = face.points5[:2].astype(np.float32)
+        dst = template[:2].astype(np.float32)
+        matrix = similarity_transform(src, dst)
+        if matrix is None:
+            matrix, _ = cv2.estimateAffinePartial2D(src, dst, method=cv2.LMEDS)
         if matrix is None:
             matrix, _ = cv2.estimateAffine2D(src, dst)
         if matrix is None:

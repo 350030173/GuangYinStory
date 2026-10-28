@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import threading
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PySide6.QtCore import QThread, Signal
 
@@ -42,9 +44,87 @@ class AnalysisWorker(QThread):
     def cancel(self) -> None:
         self._cancel = True
 
+    def _analyze_paths(
+        self, paths: list[str]
+    ) -> tuple[list[Photo], list[tuple[str, str]]] | None:
+        """多线程分析。每个线程一个 FaceEngine（OpenCV 的检测器/特征器不能共享）。
+
+        返回 None 表示已取消。
+        """
+        total = len(paths)
+        if not total:
+            return [], []
+        # 小批量多线程反而慢：每个线程都要重新加载一次 37MB 的 SFace 模型。
+        if total < 16:
+            workers = 1
+        elif total < 40:
+            workers = min(3, os.cpu_count() or 1)
+        else:
+            workers = min(6, os.cpu_count() or 1)
+        results: dict[str, Photo] = {}
+        skipped: list[tuple[str, str]] = []
+        local = threading.local()
+
+        def analyze_one(path: str) -> Photo:
+            engine = getattr(local, "engine", None)
+            if engine is None:
+                engine = FaceEngine()
+                local.engine = engine
+            return engine.analyze(path)
+
+        if workers == 1:
+            engine = FaceEngine()
+            for i, path in enumerate(paths, 1):
+                if self._cancel:
+                    return None
+                pct = int((i - 1) / total * 90)
+                try:
+                    results[path] = engine.analyze(path)
+                except Exception as exc:
+                    # 单张坏图 / 超大图只跳过，不能让整批分析失败。
+                    skipped.append((path, str(exc)))
+                    self.progress.emit(
+                        pct,
+                        f"跳过 {i}/{total} · {os.path.basename(path)}：{str(exc)[:60]}",
+                    )
+                    continue
+                self.progress.emit(pct, f"分析 {i}/{total} · {os.path.basename(path)}")
+            return [results[p] for p in paths if p in results], skipped
+
+        executor = ThreadPoolExecutor(max_workers=workers)
+        futures = {executor.submit(analyze_one, path): path for path in paths}
+        done = 0
+        cancelled = False
+        try:
+            for future in as_completed(futures):
+                if self._cancel:
+                    cancelled = True
+                    for f in futures:
+                        f.cancel()
+                    break
+                path = futures[future]
+                done += 1
+                pct = int(done / total * 90)
+                try:
+                    results[path] = future.result()
+                except Exception as exc:
+                    skipped.append((path, str(exc)))
+                    self.progress.emit(
+                        pct,
+                        f"跳过 {done}/{total} · {os.path.basename(path)}：{str(exc)[:60]}",
+                    )
+                    continue
+                self.progress.emit(
+                    pct, f"分析 {done}/{total} · {os.path.basename(path)}"
+                )
+        finally:
+            executor.shutdown(wait=not cancelled, cancel_futures=cancelled)
+        if cancelled:
+            return None
+        return [results[p] for p in paths if p in results], skipped
+
     def run(self) -> None:
         try:
-            engine = FaceEngine()
             all_paths = list_images(self.folder)
             if not all_paths:
                 self.failed.emit("这个文件夹里没有找到支持的图片（jpg/png/webp/bmp/tiff）。")
@@ -60,29 +140,12 @@ class AnalysisWorker(QThread):
                 wanted = set(self.only_paths)
                 paths = [p for p in all_paths if p in wanted]
 
-            new_photos: list[Photo] = []
-            skipped: list[tuple[str, str]] = []
-            total = len(paths)
-            for i, path in enumerate(paths, 1):
-                if self._cancel:
-                    self.cancelled.emit()
-                    return
-                pct = int((i - 1) / max(total, 1) * 90)
-                try:
-                    photo = engine.analyze(path)
-                except Exception as exc:
-                    # 单张坏图 / 超大图只跳过，不能让整批分析失败。
-                    skipped.append((path, str(exc)))
-                    self.progress.emit(
-                        pct,
-                        f"跳过 {i}/{total} · {os.path.basename(path)}：{str(exc)[:60]}",
-                    )
-                    continue
-                new_photos.append(photo)
-                self.progress.emit(pct, f"分析 {i}/{total} · {os.path.basename(path)}")
-            if self._cancel:
+            analyzed = self._analyze_paths(paths)
+            if analyzed is None:
                 self.cancelled.emit()
                 return
+            new_photos, skipped = analyzed
+            engine = FaceEngine()
 
             new_paths = {p.path for p in new_photos}
             merged = [p for p in base if p.path not in new_paths] + new_photos
@@ -171,6 +234,7 @@ class RenderWorker(QThread):
         hold_seconds: float,
         transition_seconds: float,
         show_date: bool,
+        show_filename: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -182,6 +246,7 @@ class RenderWorker(QThread):
         self.hold_seconds = hold_seconds
         self.transition_seconds = transition_seconds
         self.show_date = show_date
+        self.show_filename = show_filename
         self._cancel = False
 
     def cancel(self) -> None:
@@ -198,6 +263,7 @@ class RenderWorker(QThread):
                 hold_seconds=self.hold_seconds,
                 transition_seconds=self.transition_seconds,
                 show_date=self.show_date,
+                show_filename=self.show_filename,
                 progress=self.progress.emit,
                 cancel=lambda: self._cancel,
             )

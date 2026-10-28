@@ -384,7 +384,16 @@ class MainWindow(QMainWindow):
         self.date_check = QCheckBox("在视频中显示日期")
         self.date_check.setChecked(True)
         self.date_check.toggled.connect(self._on_date_changed)
-        v3.addWidget(self.date_check)
+        self.name_check = QCheckBox("在视频中显示文件名")
+        self.name_check.setChecked(False)
+        self.name_check.setToolTip("在画面左上角显示这张照片的文件名")
+        self.name_check.toggled.connect(self._on_date_changed)
+        label_row = QHBoxLayout()
+        label_row.setSpacing(16)
+        label_row.addWidget(self.date_check)
+        label_row.addWidget(self.name_check)
+        label_row.addStretch(1)
+        v3.addLayout(label_row)
         left_layout.addWidget(g3)
 
         # 输出放在固定底栏，避免被滚动区挡住
@@ -419,7 +428,7 @@ class MainWindow(QMainWindow):
         self.btn_analyze.setMinimumHeight(42)
         self.btn_analyze.clicked.connect(self._start_analysis)
         self.analyze_device = QComboBox()
-        self.analyze_device.addItem("CPU（推荐）", "cpu")
+        self.analyze_device.addItem("CPU 多线程（推荐）", "cpu")
         self.analyze_device.addItem("GPU（需 CUDA 版）", "gpu")
         model = self.analyze_device.model()
         gpu_item = model.item(1) if hasattr(model, "item") else None
@@ -427,12 +436,13 @@ class MainWindow(QMainWindow):
             gpu_item.setEnabled(False)
             gpu_item.setToolTip(
                 "当前安装的 OpenCV 是 CPU 版，无法用 GPU 做检测/特征提取。\n"
-                "12 张照片 CPU 分析约 1.3 秒，GPU 收益很小。"
+                "OpenCL 在这张显卡上也无法编译 OpenCV 的卷积 kernel。"
             )
-        self.analyze_device.setFixedWidth(126)
+        self.analyze_device.setFixedWidth(158)
         self.analyze_device.setToolTip(
-            "开始分析（检测 + 人脸特征）目前只能使用 CPU。\n"
-            "生成视频后面的“编码”选择才支持 GPU（NVENC/QSV/AMF）。"
+            "开始分析使用 6 个 CPU 线程并行检测/提特征。\n"
+            "当前 OpenCV 是 CPU 版，GPU 只能在生成视频时用于 H.264 编码"
+            "（NVENC/QSV/AMF）。"
         )
         self.btn_generate = QPushButton("生成视频")
         self.btn_generate.setObjectName("accent")
@@ -682,6 +692,9 @@ class MainWindow(QMainWindow):
         self.date_check.setChecked(
             _as_bool(self.settings.value("show_date", True), True)
         )
+        self.name_check.setChecked(
+            _as_bool(self.settings.value("show_filename", False), False)
+        )
         try:
             self.match_spin.setValue(
                 float(self.settings.value("match_threshold", config.DEFAULT_MATCH_THRESHOLD))
@@ -737,6 +750,7 @@ class MainWindow(QMainWindow):
             "dedupe_period", self.dedupe_combo.currentData()
         )
         self.settings.setValue("show_date", self.date_check.isChecked())
+        self.settings.setValue("show_filename", self.name_check.isChecked())
         self.settings.setValue("match_threshold", self.match_spin.value())
         self.settings.setValue("cluster_threshold", self.cluster_spin.value())
         self.settings.setValue("hold", self.hold_spin.value())
@@ -1582,6 +1596,7 @@ class MainWindow(QMainWindow):
             hold_seconds=self.hold_spin.value(),
             transition_seconds=self.trans_spin.value(),
             show_date=self.date_check.isChecked(),
+            show_filename=self.name_check.isChecked(),
         )
         worker.progress.connect(self._on_progress)
         worker.done.connect(self._on_render_done)
@@ -1689,6 +1704,7 @@ class MainWindow(QMainWindow):
             self.trans_spin,
             self.dedupe_combo,
             self.date_check,
+            self.name_check,
             self.btn_browse,
         ):
             w.setEnabled(not self._busy)
@@ -1721,8 +1737,10 @@ class MainWindow(QMainWindow):
             "3. 选择排序依据；去重粒度可选天/周/月/季/年，\n"
             "   同一时段只保留质量最高的一张（按清晰度、大小、正脸程度打分）。\n\n"
             "4. 画面范围默认“整张照片（face-movie 风格，叠加式）”；\n"
-            "   也可以切换成“人脸特写”。视频效果固定为 face-movie 人脸形变。\n\n"
-            "5. 过渡建议 1.5~2.5 秒、停留 0.8~1.2 秒，点击“生成视频”。\n\n"
+            "   也可以切换成“人脸特写”。视频效果固定为 face-movie 人脸形变。\n"
+            "   “在视频中显示文件名”默认关闭，勾选后左上角显示这张照片的文件名。\n\n"
+            "5. 过渡建议 1.0~1.5 秒、停留 0.2~0.8 秒，点击“生成视频”。\n"
+            "   过渡越长，两张脸的重影持续越久，一般不要超过 2 秒。\n\n"
             "提示：再次打开或重新选择文件夹会自动读取历史记录；\n"
             "发现新照片时会提示增量分析。参考照片最好包含小时候和成年后的正脸；\n"
             "匹配阈值越低越宽松，聚类阈值越低越容易合并成一个人。",

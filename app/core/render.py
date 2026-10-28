@@ -10,9 +10,16 @@ import uuid
 from collections.abc import Callable
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 from .. import config
 from .engine import FaceEngine
+from .morph import (
+    extend_landmarks,
+    landmarks_plausible,
+    normalize_colors,
+    unsharp_mask,
+)
 from .types import SequenceItem
 
 _HW_ENCODER: tuple[str, list[str]] | None = None
@@ -205,6 +212,88 @@ def morph_frame(
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def _build_morph_map(
+    src_pts: np.ndarray,
+    dst_pts: np.ndarray,
+    triangles: np.ndarray,
+    width: int,
+    height: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """构建“目标像素 → 源像素”的稠密坐标图（分段仿射）。"""
+    map_x = np.tile(np.arange(width, dtype=np.float32), (height, 1))
+    map_y = np.tile(np.arange(height, dtype=np.float32)[:, None], (1, width))
+    for tri in triangles:
+        src = src_pts[tri].astype(np.float32)
+        dst = dst_pts[tri].astype(np.float32)
+        x, y, w, h = cv2.boundingRect(dst)
+        if w <= 0 or h <= 0:
+            continue
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(width, x + w), min(height, y + h)
+        if x1 <= x0 or y1 <= y0:
+            continue
+        matrix = cv2.getAffineTransform(dst, src)
+        gx, gy = np.meshgrid(
+            np.arange(x0, x1, dtype=np.float32),
+            np.arange(y0, y1, dtype=np.float32),
+        )
+        sx = matrix[0, 0] * gx + matrix[0, 1] * gy + matrix[0, 2]
+        sy = matrix[1, 0] * gx + matrix[1, 1] * gy + matrix[1, 2]
+        mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        local = dst - np.array([x0, y0], dtype=np.float32)
+        cv2.fillConvexPoly(mask, np.round(local).astype(np.int32), 255)
+        inside = mask > 0
+        map_x[y0:y1, x0:x1][inside] = sx[inside]
+        map_y[y0:y1, x0:x1][inside] = sy[inside]
+    return map_x, map_y
+
+
+class MorphRenderer:
+    """一段过渡的快速形变器。
+
+    每个三角形网格只构建一次稠密坐标图；中间帧在“恒等图”和端点图之间
+    线性插值，再用两次 ``cv2.remap`` 完成，比逐三角形 warpAffine 快一个数量级。
+    """
+
+    def __init__(
+        self,
+        img_a: np.ndarray,
+        img_b: np.ndarray,
+        points_a: np.ndarray,
+        points_b: np.ndarray,
+        triangles: np.ndarray,
+    ) -> None:
+        self.a = np.ascontiguousarray(img_a)
+        self.b = np.ascontiguousarray(img_b)
+        height, width = img_a.shape[:2]
+        # A 在 t=1 时被拉到 B 的形状：目标 = B，源 = A
+        self.map_a_x, self.map_a_y = _build_morph_map(
+            points_a, points_b, triangles, width, height
+        )
+        # B 在 t=0 时被拉到 A 的形状：目标 = A，源 = B
+        self.map_b_x, self.map_b_y = _build_morph_map(
+            points_b, points_a, triangles, width, height
+        )
+        self.id_x = np.tile(np.arange(width, dtype=np.float32), (height, 1))
+        self.id_y = np.tile(np.arange(height, dtype=np.float32)[:, None], (1, width))
+
+    def frame(self, t: float) -> np.ndarray:
+        a = 1.0 - t
+        mx = cv2.addWeighted(self.id_x, a, self.map_a_x, t, 0.0)
+        my = cv2.addWeighted(self.id_y, a, self.map_a_y, t, 0.0)
+        warped_a = cv2.remap(
+            self.a, mx, my, cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        mx = cv2.addWeighted(self.map_b_x, a, self.id_x, t, 0.0)
+        my = cv2.addWeighted(self.map_b_y, a, self.id_y, t, 0.0)
+        warped_b = cv2.remap(
+            self.b, mx, my, cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        return cv2.addWeighted(warped_a, a, warped_b, t, 0)
+
+
 def _zoom_frame(frame: np.ndarray, factor: float) -> np.ndarray:
     """中心缓慢推近：factor=1 原图，1.06 放大 6%。"""
     if factor <= 1.0:
@@ -252,6 +341,75 @@ def draw_date_label(frame: np.ndarray, text: str) -> None:
     cv2.putText(
         frame, text, (x, y), font, scale, (255, 255, 255), thickness, cv2.LINE_AA
     )
+
+
+_FONT_CACHE: dict[int, ImageFont.FreeTypeFont] = {}
+_FONT_PATHS = (
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/msyhbd.ttc",
+    "C:/Windows/Fonts/simhei.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+)
+
+
+def _label_font(size: int):
+    """文件名可能是中文；OpenCV 的 Hershey 字体不支持，改用系统字体。"""
+    cached = _FONT_CACHE.get(size)
+    if cached is not None:
+        return cached
+    font = None
+    for path in _FONT_PATHS:
+        if os.path.isfile(path):
+            try:
+                font = ImageFont.truetype(path, size)
+                break
+            except OSError:
+                continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size)
+        except TypeError:
+            # Pillow < 9.2 的 load_default 不接受尺寸参数。
+            font = ImageFont.load_default()
+    _FONT_CACHE[size] = font
+    return font
+
+
+def _fit_label(draw: ImageDraw.ImageDraw, text: str, font, max_width: float) -> str:
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    stem, ext = os.path.splitext(text)
+    if not stem:
+        stem, ext = text, ""
+    candidate = text
+    while stem and draw.textlength(candidate, font=font) > max_width:
+        stem = stem[:-1]
+        candidate = stem + "…" + ext
+    return candidate
+
+
+def draw_name_label(frame: np.ndarray, text: str) -> None:
+    """左上角画文件名（支持中文，超长自动截断）。"""
+    h, w = frame.shape[:2]
+    size = max(14, int(round(min(w, h) * 0.03)))
+    font = _label_font(size)
+    margin = max(12, int(min(w, h) * 0.03))
+    pad = max(6, int(size * 0.45))
+    image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)).convert("RGBA")
+    draw = ImageDraw.Draw(image)
+    text = _fit_label(draw, text, font, int(w * 0.72))
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    x, y = margin, margin
+    overlay = Image.new("RGBA", image.size, (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    od.rectangle(
+        (x - pad, y - pad, x + tw + pad, y + th + pad * 2),
+        fill=(0, 0, 0, 110),
+    )
+    od.text((x, y), text, font=font, fill=(255, 255, 255, 255), anchor="lt")
+    composed = Image.alpha_composite(image, overlay).convert("RGB")
+    frame[:] = cv2.cvtColor(np.asarray(composed), cv2.COLOR_RGB2BGR)
 
 
 class FFmpegWriter:
@@ -378,6 +536,7 @@ def render_video(
     hold_seconds: float = config.DEFAULT_HOLD_SECONDS,
     transition_seconds: float = config.DEFAULT_TRANSITION_SECONDS,
     show_date: bool = True,
+    show_filename: bool = False,
     size: int | tuple[int, int] | None = None,
     progress: Callable[[int, str], None] | None = None,
     cancel: Callable[[], bool] | None = None,
@@ -393,78 +552,95 @@ def render_video(
 
     if frame_mode in ("whole", "whole_overlay"):
         canvas = (int(config.WHOLE_VIDEO_SIZE[0]), int(config.WHOLE_VIDEO_SIZE[1]))
-        align_size = canvas
         whole = True
     else:
         side = int(size or config.VIDEO_SIZE)
         canvas = (side, side)
-        align_size = side
         whole = False
     overlay = frame_mode == "whole_overlay"
 
     engine = engine or FaceEngine()
-    aligned: list[np.ndarray] = []
-    landmarks: list[np.ndarray | None] = []
     want_morph = effect == "morph"
     is_average = effect == "average"
-    overlay_prev: np.ndarray | None = None
 
+    # 第一阶段：每张照片独立对齐，顺便算 68 点和（叠加式）有效区域。
+    # 先不叠加，是为了能对整段序列统一做肤色归一化。
     total_prep = len(items)
+    frames: list[np.ndarray] = []
+    masks: list[np.ndarray | None] = []
+    landmarks: list[np.ndarray | None] = []
     for i, item in enumerate(items):
         if cancel and cancel():
             raise InterruptedError("已取消")
         img = engine.load_image(item.photo.path)
-        pts68 = None
-        if overlay:
-            # face-movie 的 -overlay：新照片贴在上一次的对齐合成图上，
-            # 只覆盖新照片自身的矩形区域，周围保留之前照片。
+        if whole:
             frame, matrix = engine.align_whole(img, item.face, size=canvas)
-            if overlay_prev is not None:
-                src_mask = cv2.warpAffine(
-                    np.ones(img.shape[:2], dtype=np.float32),
-                    matrix,
-                    (canvas[0], canvas[1]),
-                    flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0.0,
-                )
-                src_mask = np.clip(src_mask, 0.0, 1.0)[..., None]
-                frame = (
-                    frame.astype(np.float32) * src_mask
-                    + overlay_prev.astype(np.float32) * (1.0 - src_mask)
-                ).astype(np.uint8)
-                # 给新照片加一圈白边，接近 face-movie 的 -border 效果。
-                mask_u8 = (src_mask[..., 0] > 0.5).astype(np.uint8) * 255
-                inner = cv2.erode(
-                    mask_u8, np.ones((3, 3), np.uint8), iterations=2
-                )
-                ring = (mask_u8 > 0) & (inner == 0)
-                frame[ring] = (255, 255, 255)
-            overlay_prev = frame
-            if want_morph:
-                pts68 = engine.landmarks68(img, item.face.bbox)
-                if pts68 is not None:
-                    pts68 = cv2.transform(
-                        pts68.reshape(1, -1, 2), matrix
-                    ).reshape(-1, 2)
-                    pts68[:, 0] = np.clip(pts68[:, 0], 0, canvas[0] - 1)
-                    pts68[:, 1] = np.clip(pts68[:, 1], 0, canvas[1] - 1)
-        elif want_morph:
-            frame, pts68 = engine.align_with_landmarks(
-                img, item.face, size=align_size, whole=whole
-            )
         else:
-            if whole:
-                frame, _ = engine.align_whole(img, item.face, size=canvas)
-            else:
-                frame, _ = engine.align_face(img, item.face, size=canvas[0])
+            frame, matrix = engine.align_face(img, item.face, size=canvas[0])
+
+        mask = None
+        if overlay:
+            mask = cv2.warpAffine(
+                np.ones(img.shape[:2], dtype=np.float32),
+                matrix,
+                (canvas[0], canvas[1]),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+            # 用 uint8 存有效区域：叠加式照片多时能省 3/4 内存。
+            mask = np.round(np.clip(mask, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+        pts68 = None
+        if want_morph:
+            pts68 = engine.landmarks68(img, item.face.bbox)
+            if pts68 is not None:
+                pts68 = cv2.transform(
+                    pts68.reshape(1, -1, 2), matrix
+                ).reshape(-1, 2)
+                pts68[:, 0] = np.clip(pts68[:, 0], 0, canvas[0] - 1)
+                pts68[:, 1] = np.clip(pts68[:, 1], 0, canvas[1] - 1)
+                pts68 = pts68.astype(np.float32)
+                if not landmarks_plausible(pts68):
+                    pts68 = None
+        frames.append(frame)
+        masks.append(mask)
         landmarks.append(pts68)
-        aligned.append(frame)
         if progress:
             progress(
                 int((i + 1) / total_prep * 15),
                 f"对齐人脸 {i + 1}/{total_prep}",
             )
+
+    # 肤色归一化：把每张脸的颜色向序列中位数靠拢，过渡时不会一帧亮一帧暗。
+    if want_morph:
+        valid = [i for i, pts in enumerate(landmarks) if pts is not None]
+        if len(valid) >= 2:
+            normalized = normalize_colors(
+                [frames[i] for i in valid],
+                [landmarks[i] for i in valid],
+                strength=config.MORPH_COLOR_STRENGTH,
+            )
+            for i, frame in zip(valid, normalized):
+                frames[i] = frame
+
+    # 第二阶段（叠加式）：新照片贴在上一次的对齐合成图上，
+    # 只覆盖新照片自身的区域，周围保留之前照片。
+    aligned = frames
+    if overlay:
+        aligned = []
+        overlay_prev: np.ndarray | None = None
+        for frame, mask in zip(frames, masks):
+            if overlay_prev is not None and mask is not None:
+                w = mask.astype(np.float32) / 255.0
+                frame = cv2.blendLinear(frame, overlay_prev, w, 1.0 - w)
+                # 给新照片加一圈白边，接近 face-movie 的 -border 效果。
+                inner = cv2.erode(mask, np.ones((3, 3), np.uint8), iterations=2)
+                ring = (mask > 0) & (inner == 0)
+                frame[ring] = (255, 255, 255)
+            aligned.append(frame)
+            overlay_prev = frame
+        del frames
 
     hold_frames = max(1, int(round(hold_seconds * fps)))
     trans_frames = max(2, int(round(transition_seconds * fps)))
@@ -497,6 +673,8 @@ def render_video(
                     frame = _zoom_frame(aligned[i], factor)
                     if show_date:
                         draw_date_label(frame, item.date_label)
+                    if show_filename:
+                        draw_name_label(frame, os.path.basename(item.photo.path))
                     writer.write(frame)
                     written += 1
                     if written % 5 == 0:
@@ -505,6 +683,8 @@ def render_video(
                 held = aligned[i].copy()
                 if show_date:
                     draw_date_label(held, item.date_label)
+                if show_filename:
+                    draw_name_label(held, os.path.basename(item.photo.path))
                 for _ in range(repeats):
                     if cancel and cancel():
                         raise InterruptedError("已取消")
@@ -520,28 +700,44 @@ def render_video(
             pts_b = landmarks[i + 1]
             use_morph = want_morph and pts_a is not None and pts_b is not None
             if use_morph:
-                # face-movie 风格：68 点 + 额头点做三角剖分形变；
-                # 身体/背景不参与形变，只做交叉溶解，过渡更平滑。
-                pa = np.asarray(pts_a, dtype=np.float32)
-                pb = np.asarray(pts_b, dtype=np.float32)
+                # face-movie 风格：68 点 + 8 个画面锚点做三角剖分形变。
+                # 锚点让背景/身体跟着脸一起形变，避免凸包外的交叉溶解重影。
+                pa = extend_landmarks(pts_a, canvas[0], canvas[1])
+                pb = extend_landmarks(pts_b, canvas[0], canvas[1])
                 triangles = build_triangles(
                     (pa + pb) / 2.0, canvas[0], canvas[1]
                 )
                 use_morph = len(triangles) > 16
             if use_morph:
                 morph_pairs += 1
+                renderer = MorphRenderer(
+                    aligned[i], aligned[i + 1], pa, pb, triangles
+                )
             else:
                 fade_pairs += 1
+
+            overlay_w = overlay_w_inv = None
+            if overlay and use_morph and masks[i + 1] is not None:
+                # 权重只算一次；逐帧用 cv2.blendLinear（比 numpy 逐像素混合快十几倍）。
+                overlay_w = masks[i + 1].astype(np.float32) / 255.0
+                overlay_w_inv = 1.0 - overlay_w
 
             for k in range(1, trans_frames + 1):
                 if cancel and cancel():
                     raise InterruptedError("已取消")
                 t = k / (trans_frames + 1)
                 if use_morph:
-                    frame = morph_frame(aligned[i], aligned[i + 1], pa, pb, triangles, t)
-                    # 过渡帧轻微模糊，弱化两张脸叠加的硬边/重影。
-                    sigma = max(0.6, min(frame.shape[:2]) * 0.0016)
+                    frame = renderer.frame(t)
+                    if overlay_w is not None:
+                        # 叠加式：只在下一张照片覆盖的区域做形变，
+                        # 其余部分保持已经累积的背景，避免整幅画面半透明重影。
+                        frame = cv2.blendLinear(
+                            frame, aligned[i], overlay_w, overlay_w_inv
+                        )
+                    # 过渡帧轻微模糊，弱化两张脸叠加的硬边/重影；再锐化找回细节。
+                    sigma = max(0.5, min(frame.shape[:2]) * 0.0011)
                     frame = cv2.GaussianBlur(frame, (0, 0), sigmaX=sigma)
+                    frame = unsharp_mask(frame, config.MORPH_UNSHARP_AMOUNT)
                 elif effect == "wipe":
                     frame = _wipe_frame(aligned[i], aligned[i + 1], t)
                 else:
