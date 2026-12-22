@@ -312,3 +312,62 @@ build.bat
 - `testdata/face-movie-demo/` 来自 face-movie 仓库，仅用于本地演示/测试；对外分发时请遵守其 GPL-3.0 许可。
 - `bin/ffmpeg.exe` 是 Gyan.dev 的 **6.1.1 full build**（GPLv3），选它是因为兼容 GTX 960 的 560 驱动；系统里的 ffmpeg 9.0 要求更新的 NVENC API。对外分发时请附带 ffmpeg 的许可与源码获取方式，或替换成 LGPL 构建；仅自己使用则不受影响。
 - 所有照片与人脸特征只在本机内存中处理，不联网、不上传。
+
+## 双平台同步（Gitee + GitHub）
+
+本仓库同时推送到两个平台：
+
+| 平台 | remote | 地址 |
+| --- | --- | --- |
+| Gitee | `origin` | https://gitee.com/wesleyxu123/guang-yin-story |
+| GitHub | `github` | https://github.com/350030173/GuangYinStory |
+
+两个平台的 `main` 与 `master` 分支始终保持同一个提交。
+
+### 日常使用
+
+- **上传.bat** —— 提交本地改动并推送，**先 Gitee 再 GitHub**。双击后按提示输入本次更新说明即可。
+- **下载.bat** —— 拉取远端更新，**先 Gitee 再 GitHub**，合并到当前分支。
+- **发布.bat** —— 把 `dist_single\GuangYinStory.exe` 发布到两边的 Release（exe 不进 Git 仓库）。
+
+底层逻辑在 `tools/sync_push.py`、`tools/sync_pull.py`、`tools/publish_release.py`，
+`.bat` 只负责定位 Python 并调用它们（优先用 `D:\Python313\python.exe`，否则用 PATH 里的 python）。
+
+### 大文件说明
+
+GitHub 单文件硬限制 100 MB，Git LFS 免费额度 10 GiB（超出即按量计费）。因此：
+
+- **代码、模型走 Git 仓库**：`models/lbfmodel.yaml`（53.8 MB）在 GitHub 允许范围内，
+  只是会有一条超过 50 MB 的警告，不影响推送。
+- **exe 走 Release**：GitHub Release 资产上限 2 GiB 且不占 LFS 配额；
+  Gitee 发行版单附件上限 100 MB、仓库附件总量 1 GB，所以 Gitee 侧自动拆成
+  `GuangYinStory.exe.001/.002/...` 分卷，合并命令写在发行说明里。
+- `dist_single/`、`build_single/`、`bin/ffmpeg.exe` 已在 `.gitignore` 中，不进仓库。
+  历史里曾经误提交过这些大文件，已用 `git filter-branch` 重写历史清除
+  （仓库体积 603 MB → 84 MB），两个平台都做了强制推送。
+
+### 发布 exe 需要令牌
+
+Gitee 和 GitHub 的 Release 都要用 API 上传，需要各自的访问令牌。
+在项目根目录建 `release_token.txt`（已被 `.gitignore` 忽略，不会提交）：
+
+```
+GITEE_TOKEN=你的gitee私人令牌
+GITHUB_TOKEN=你的github令牌
+```
+
+- Gitee 令牌：https://gitee.com/profile/personal_access_tokens ，勾选 `projects` 权限
+- GitHub 令牌：https://github.com/settings/tokens ，勾选 `repo` 权限
+
+也可以用环境变量 `GITEE_TOKEN` / `GITHUB_TOKEN` 代替文件。
+
+---
+
+## 目录结构补充
+
+```
+tools/sync_push.py       上传：提交 + 先 Gitee 后 GitHub 推送
+tools/sync_pull.py       下载：先 Gitee 后 GitHub 拉取合并
+tools/publish_release.py 发布 exe 到两平台 Release（Gitee 侧自动分卷）
+上传.bat / 下载.bat / 发布.bat   双击入口
+```
