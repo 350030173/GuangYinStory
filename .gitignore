@@ -1,3 +1,5 @@
+# 用户自留历史记录，不纳入项目
+对话历史记录.txt
 .venv/
 __pycache__/
 *.py[cod]
@@ -13,7 +15,6 @@ bin/ffmpeg.exe
 app_settings.ini
 analysis_cache.db*
 GuangYinStory_data/
-对话历史记录.txt
 release_token.txt
 release_parts/
 *.bundle
