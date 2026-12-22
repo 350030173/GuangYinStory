@@ -13,3 +13,4 @@ bin/ffmpeg.exe
 app_settings.ini
 analysis_cache.db*
 GuangYinStory_data/
+对话历史记录.txt
